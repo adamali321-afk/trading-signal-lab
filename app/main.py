@@ -58,9 +58,11 @@ async def usd_eur_rate():
 _yahoo_quote_cache = {}
 
 
-def _completed_signal_candles(rows, interval):
+def _completed_signal_candles(rows, interval, now=None):
     """Exclude the still-forming candle from indicator calculations."""
-    now = datetime.now(timezone.utc)
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
     if interval == '1day':
         ny_date = now.astimezone(ZoneInfo('America/New_York')).date()
         completed = []
