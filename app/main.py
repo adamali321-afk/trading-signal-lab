@@ -97,9 +97,38 @@ async def live_quote(symbol: str):
         if router.alpaca:
             result = await router.alpaca.quote(symbol)
         else:
-            raise RuntimeError("Alpaca API credentials are not configured; add ALPACA_API_KEY and ALPACA_SECRET_KEY.")
+            # Keep the existing dashboard usable until Alpaca keys are configured.
+            # Twelve Data Basic is treated as regular-session/previous-close data only.
+            if not TWELVE_DATA_API_KEY:
+                raise RuntimeError("Add ALPACA_API_KEY and ALPACA_SECRET_KEY in Render to enable Alpaca IEX quotes.")
+            async with httpx.AsyncClient(timeout=12) as client:
+                response = await client.get("https://api.twelvedata.com/quote", params={
+                    "symbol": symbol, "apikey": TWELVE_DATA_API_KEY, "format": "JSON"
+                })
+                response.raise_for_status()
+                payload = response.json()
+            if payload.get("status") == "error":
+                raise RuntimeError(payload.get("message", "Twelve Data quote unavailable"))
+            value = float(payload.get("close") or 0)
+            stamp = int(payload.get("timestamp")) if payload.get("timestamp") else None
+            quote_time = datetime.fromtimestamp(stamp, timezone.utc) if stamp else None
+            age = (now - quote_time).total_seconds() if quote_time else None
+            fresh = age is not None and -60 <= age <= 300
+            ny = now.astimezone(ZoneInfo("America/New_York"))
+            minute_of_day = ny.hour * 60 + ny.minute
+            regular_clock = ny.weekday() < 5 and 9 * 60 + 30 <= minute_of_day < 16 * 60
+            session = "REGULAR SESSION" if fresh and regular_clock else "PREVIOUS CLOSE"
+            result = {
+                "symbol": symbol, "price": value, "currency": payload.get("currency", "USD"),
+                "session": session, "timestamp": stamp, "quote_datetime": payload.get("datetime"),
+                "previous_close": float(payload.get("previous_close") or value),
+                "is_live_session_price": session == "REGULAR SESSION",
+                "source": "Twelve Data Basic (temporary fallback; no extended-hours entitlement)",
+                "exchange": payload.get("exchange"), "age_seconds": round(age, 1) if age is not None else None,
+                "market_coverage": "Limited venue coverage; not consolidated"
+            }
         if not result.get('price') or result['price'] <= 0:
-            raise RuntimeError("Alpaca did not return a valid latest trade or previous close.")
+            raise RuntimeError("Market-data provider did not return a valid latest trade or previous close.")
         result['session_state'] = result.get('session')
         result['cached'] = False
         _twelve_quote_cache[symbol] = {'payload': result, 'fetched_at': now}
