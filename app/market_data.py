@@ -26,7 +26,7 @@ class TwelveDataProvider:
     def __init__(self, api_key: str): self.api_key = api_key
     async def candles(self, symbol: str, interval: str, outputsize: int = 300) -> list[Candle]:
         if not self.api_key: raise RuntimeError("Twelve Data API key is not configured")
-        params = {"symbol": symbol, "interval": interval, "outputsize": outputsize, "apikey": self.api_key, "format": "JSON", "order": "ASC"}
+        params = {"symbol": symbol, "interval": interval, "outputsize": outputsize, "apikey": self.api_key, "format": "JSON", "order": "ASC", "timezone": "UTC"}
         async with httpx.AsyncClient(timeout=25) as client:
             response = await client.get(self.BASE_URL, params=params)
             response.raise_for_status(); payload = response.json()
