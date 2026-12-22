@@ -168,7 +168,16 @@ async def backtest_symbol(symbol:str,interval:str=Query('1day'),outputsize:int=Q
     if interval not in INTERVALS: raise HTTPException(400,'Unsupported interval')
     try:
         data,provider,errors=await router.candles(symbol.upper(),interval,outputsize)
-        result=run_backtest(data,max_holding)
-        return {'symbol':symbol.upper(),'interval':interval,'provider':provider,'provider_fallbacks':errors,**result}
+        benchmark_candles = {}
+        benchmark_errors = []
+        for benchmark in ("SPY", "QQQ"):
+            try:
+                rows, benchmark_provider, fallback_errors = await router.candles(benchmark, interval, outputsize)
+                benchmark_candles[benchmark] = rows
+                benchmark_errors.extend(fallback_errors)
+            except Exception as benchmark_error:
+                benchmark_errors.append(f"{benchmark}: {str(benchmark_error)[:120]}")
+        result=run_backtest(data,max_holding,benchmark_candles if len(benchmark_candles)==2 else None)
+        return {'symbol':symbol.upper(),'interval':interval,'provider':provider,'provider_fallbacks':errors+benchmark_errors,**result}
     except ValueError as e: raise HTTPException(422,str(e)) from e
     except Exception as e: raise HTTPException(502,str(e)) from e
