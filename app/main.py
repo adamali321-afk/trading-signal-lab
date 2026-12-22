@@ -6,7 +6,7 @@ import secrets
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 import httpx
-from .config import TWELVE_DATA_API_KEY, MARKET_DATA_PROVIDER, ENABLE_YAHOO_FALLBACK, APP_VERSION, STRATEGY_VERSION, REPORT_JOB_TOKEN
+from .config import TWELVE_DATA_API_KEY, MARKET_DATA_PROVIDER, APP_VERSION, STRATEGY_VERSION, REPORT_JOB_TOKEN
 from .market_data import MarketDataRouter
 from .analysis import analyse
 from .backtest import run_backtest
@@ -15,7 +15,7 @@ from .db import init_db, save_signal, list_signals, list_trades, update_open_tra
 app=FastAPI(title="Trading Signal Lab",version=APP_VERSION,description="Local-first market analysis and paper-trading journal. No live order execution.")
 BASE=Path(__file__).resolve().parent
 app.mount('/static',StaticFiles(directory=BASE/'static'),name='static')
-router=MarketDataRouter(MARKET_DATA_PROVIDER,TWELVE_DATA_API_KEY,ENABLE_YAHOO_FALLBACK)
+router=MarketDataRouter(MARKET_DATA_PROVIDER,TWELVE_DATA_API_KEY)
 _fx_cache={'rate':None,'date':None,'fetched_at':None}
 INTERVALS={'5min','15min','1h','4h','1day'}
 WATCHLIST=['NVDA','MU','AMD','INTC','MSFT','AAPL','AMZN','TSLA','IREN','CRWV','APLD','WDC','STX','TERA','RIOT','QBTS','RKLB','QQQ','SPY','DIA','IWM']
@@ -28,7 +28,7 @@ def home(): return (BASE/'static'/'index.html').read_text(encoding='utf-8')
 
 
 @app.get('/api/health')
-def health(): return {'status':'ok','version':APP_VERSION,'strategy_version':STRATEGY_VERSION,'primary_provider':MARKET_DATA_PROVIDER,'yahoo_fallback_enabled':ENABLE_YAHOO_FALLBACK,'twelve_data_key_configured':bool(TWELVE_DATA_API_KEY),'live_trading_enabled':False}
+def health(): return {'status':'ok','version':APP_VERSION,'strategy_version':STRATEGY_VERSION,'primary_provider':MARKET_DATA_PROVIDER,'yahoo_fallback_enabled':False,'twelve_data_key_configured':bool(TWELVE_DATA_API_KEY),'live_trading_enabled':False}
 
 @app.get('/api/watchlist')
 def watchlist(): return WATCHLIST
@@ -55,7 +55,7 @@ async def usd_eur_rate():
         raise HTTPException(502,f'USD/EUR reference rate unavailable: {str(exc)[:160]}') from exc
 
 
-_yahoo_quote_cache = {}
+_twelve_quote_cache = {}
 
 
 def _completed_signal_candles(rows, interval, now=None):
@@ -85,50 +85,57 @@ def _completed_signal_candles(rows, interval, now=None):
 
 @app.get('/api/quote/{symbol}')
 async def live_quote(symbol: str):
-    """Yahoo indicative quote including pre/post-market where Yahoo provides it."""
+    """Twelve Data quote with extended-hours requested; stale closes are never labelled live."""
     symbol = symbol.upper().strip()
     if not symbol or len(symbol) > 30 or not symbol.replace('-', '').replace('.', '').isalnum():
         raise HTTPException(400, 'Invalid symbol')
+    if not TWELVE_DATA_API_KEY:
+        raise HTTPException(503, 'Twelve Data API key is not configured')
     now = datetime.now(timezone.utc)
-    cached = _yahoo_quote_cache.get(symbol)
-    if cached and now - cached['fetched_at'] < timedelta(seconds=20):
+    cached = _twelve_quote_cache.get(symbol)
+    if cached and now - cached['fetched_at'] < timedelta(seconds=15):
         return {**cached['payload'], 'cached': True}
-    url = f'https://query1.finance.yahoo.com/v8/finance/chart/{symbol}'
-    params = {'range': '1d', 'interval': '1m', 'includePrePost': 'true'}
-    headers = {'User-Agent': 'Mozilla/5.0 (compatible; TradingSignalLab/1.0)'}
     try:
-        async with httpx.AsyncClient(timeout=12, headers=headers) as client:
-            response = await client.get(url, params=params)
+        async with httpx.AsyncClient(timeout=12) as client:
+            response = await client.get('https://api.twelvedata.com/quote', params={
+                'symbol': symbol, 'apikey': TWELVE_DATA_API_KEY, 'prepost': 'true', 'format': 'JSON'
+            })
             response.raise_for_status()
-            chart = response.json().get('chart', {})
-        if chart.get('error'):
-            raise RuntimeError(str(chart['error']))
-        result = (chart.get('result') or [None])[0]
-        if not result:
-            raise RuntimeError('Yahoo Finance returned no quote data')
-        meta = result.get('meta', {})
-        state = str(meta.get('marketState') or 'UNKNOWN').upper()
-        regular, pre, post = meta.get('regularMarketPrice'), meta.get('preMarketPrice'), meta.get('postMarketPrice')
-        if state.startswith('PRE') and pre is not None:
-            value, stamp, label = pre, meta.get('preMarketTime'), 'PRE-MARKET'
-        elif state.startswith('POST') and post is not None:
-            value, stamp, label = post, meta.get('postMarketTime'), 'AFTER-HOURS'
-        elif state in ('REGULAR', 'REGULARMARKET') and regular is not None:
-            value, stamp, label = regular, meta.get('regularMarketTime'), 'REGULAR SESSION'
+            payload = response.json()
+        if 'status' in payload and payload.get('status') == 'error':
+            raise RuntimeError(payload.get('message', 'Twelve Data quote request failed'))
+        value = float(payload.get('close'))
+        if value <= 0:
+            raise ValueError('Twelve Data returned an invalid quote price')
+        stamp = int(payload.get('timestamp')) if payload.get('timestamp') else None
+        quote_time = datetime.fromtimestamp(stamp, timezone.utc) if stamp else None
+        age_seconds = (now - quote_time).total_seconds() if quote_time else None
+        fresh = age_seconds is not None and -60 <= age_seconds <= 300
+        ny_now = now.astimezone(ZoneInfo('America/New_York'))
+        regular_clock = ny_now.weekday() < 5 and (ny_now.hour, ny_now.minute) >= (9, 30) and (ny_now.hour, ny_now.minute) < (16, 0)
+        extended = str(payload.get('is_extended_hours', '')).lower() in ('true', '1')
+        if fresh and extended:
+            session = 'EXTENDED HOURS'
+        elif fresh and regular_clock:
+            session = 'REGULAR SESSION'
         else:
-            value, stamp, label = regular, meta.get('regularMarketTime'), 'PREVIOUS CLOSE'
-        if value is None:
-            raise RuntimeError('Yahoo Finance has no usable market price')
-        payload = {'symbol': symbol, 'price': float(value), 'currency': meta.get('currency', 'USD'),
-            'market_state': state, 'session': label, 'timestamp': int(stamp) if stamp else None,
-            'previous_close': float(meta.get('chartPreviousClose') or meta.get('previousClose') or regular or value),
-            'is_live_session_price': label in ('PRE-MARKET', 'REGULAR SESSION', 'AFTER-HOURS'),
-            'source': 'Yahoo Finance chart quote (unofficial)', 'exchange_timezone': meta.get('exchangeTimezoneName'),
-            'cached': False}
-        _yahoo_quote_cache[symbol] = {'payload': payload, 'fetched_at': now}
-        return payload
+            session = 'PREVIOUS CLOSE'
+        result = {
+            'symbol': symbol, 'price': value, 'currency': payload.get('currency', 'USD'),
+            'session': session, 'session_state': 'EXTENDED' if extended else ('REGULAR' if session == 'REGULAR SESSION' else 'UNKNOWN'),
+            'timestamp': stamp, 'quote_datetime': payload.get('datetime'),
+            'previous_close': float(payload.get('previous_close') or value),
+            'is_live_session_price': session in ('EXTENDED HOURS', 'REGULAR SESSION'),
+            'source': 'Twelve Data quote API', 'exchange': payload.get('exchange'),
+            'is_extended_hours': extended, 'age_seconds': round(age_seconds, 1) if age_seconds is not None else None,
+            'cached': False
+        }
+        _twelve_quote_cache[symbol] = {'payload': result, 'fetched_at': now}
+        return result
+    except HTTPException:
+        raise
     except Exception as exc:
-        raise HTTPException(502, f'Yahoo live quote unavailable: {str(exc)[:180]}') from exc
+        raise HTTPException(502, f'Twelve Data quote unavailable: {str(exc)[:180]}') from exc
 
 @app.get('/api/candles/{symbol}')
 async def candles(symbol:str,interval:str=Query('15min'),outputsize:int=Query(300,ge=60,le=5000)):
@@ -188,9 +195,9 @@ async def analyse_symbol(symbol:str,interval:str=Query('15min')):
                 result['direction'] = 'WAIT'
                 result['entry_reference'] = None; result['stop_loss'] = None
                 result['take_profit'] = None; result['risk_reward'] = None
-                result['session_gate'] = f"Signal paused: US regular session is not open ({quote['session']}). Indicators use the latest available candle; the Yahoo quote is indicative only."
+                result['session_gate'] = f"Signal paused: US regular session is not open ({quote['session']}). Indicators use completed candles; the Twelve Data quote is indicative only."
             else:
-                result['session_gate'] = 'US regular session confirmed by Yahoo quote.'
+                result['session_gate'] = 'US regular session confirmed by Twelve Data quote.'
         except Exception as quote_error:
             result['session_gate'] = f"Session could not be verified ({str(quote_error)[:100]}). No fresh quote is available; intraday signal paused."
             result['direction'] = 'WAIT'
