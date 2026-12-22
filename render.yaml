@@ -9,7 +9,5 @@ services:
         sync: false
       - key: MARKET_DATA_PROVIDER
         value: twelvedata
-      - key: ENABLE_YAHOO_FALLBACK
-        value: true
       - key: DATABASE_URL
         sync: false

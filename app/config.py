@@ -5,7 +5,6 @@ from dotenv import load_dotenv
 load_dotenv()
 TWELVE_DATA_API_KEY = os.getenv("TWELVE_DATA_API_KEY", "").strip()
 MARKET_DATA_PROVIDER = os.getenv("MARKET_DATA_PROVIDER", "twelvedata").strip().lower()
-ENABLE_YAHOO_FALLBACK = os.getenv("ENABLE_YAHOO_FALLBACK", "true").strip().lower() in {"1", "true", "yes", "on"}
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 DATABASE_PATH = os.getenv("DATABASE_PATH", "./data/trading_signals.db")
 if not DATABASE_URL:
