@@ -83,7 +83,8 @@ def analyse(candles: list[Candle], market_context: dict | None = None) -> dict:
         raise ValueError(f"Need at least 60 candles; received {len(candles)}")
     market_context = market_context or {}
     closes, volumes = [c.close for c in candles], [c.volume for c in candles]
-    ema20, ema50, ema200 = _ema(closes, 20), _ema(closes, 50), _ema(closes, 200) if len(closes) >= 200 else (None, None)
+    ema20, ema50 = _ema(closes, 20), _ema(closes, 50)
+    ema200 = _ema(closes, 200) if len(closes) >= 200 else None
     macd_line = [a - b for a, b in zip(_ema(closes, 12), _ema(closes, 26))]
     signal_line = _ema(macd_line, 9)
     rsi, atr, adx = _rsi(closes), _atr(candles), _adx(candles)
