@@ -4,6 +4,7 @@ from fastapi.staticfiles import StaticFiles
 from pathlib import Path
 import secrets
 from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
 import httpx
 from .config import TWELVE_DATA_API_KEY, MARKET_DATA_PROVIDER, ENABLE_YAHOO_FALLBACK, APP_VERSION, STRATEGY_VERSION, REPORT_JOB_TOKEN
 from .market_data import MarketDataRouter
@@ -55,6 +56,30 @@ async def usd_eur_rate():
 
 
 _yahoo_quote_cache = {}
+
+
+def _completed_signal_candles(rows, interval):
+    """Exclude the still-forming candle from indicator calculations."""
+    now = datetime.now(timezone.utc)
+    if interval == '1day':
+        ny_date = now.astimezone(ZoneInfo('America/New_York')).date()
+        completed = []
+        for candle in rows:
+            stamp = datetime.fromisoformat(candle.datetime.replace('Z', '+00:00'))
+            if stamp.date() < ny_date:
+                completed.append(candle)
+        return completed
+    durations = {'5min': timedelta(minutes=5), '15min': timedelta(minutes=15),
+                 '1h': timedelta(hours=1), '4h': timedelta(hours=4)}
+    duration = durations[interval]
+    completed = []
+    for candle in rows:
+        stamp = datetime.fromisoformat(candle.datetime.replace('Z', '+00:00'))
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        if stamp + duration <= now:
+            completed.append(candle)
+    return completed
 
 @app.get('/api/quote/{symbol}')
 async def live_quote(symbol: str):
@@ -117,6 +142,7 @@ async def _build_market_context(symbol, interval, candles):
     import asyncio
     async def fetch_benchmark(ticker):
         rows, provider, errors = await router.candles(ticker, interval, 220)
+        rows = _completed_signal_candles(rows, interval)
         closes = [row.close for row in rows]
         ema20 = sum(closes[-20:]) / 20
         ema50 = sum(closes[-50:]) / 50
@@ -144,6 +170,9 @@ async def analyse_symbol(symbol:str,interval:str=Query('15min')):
     if not symbol or len(symbol)>30: raise HTTPException(400,'Invalid symbol')
     try:
         data,provider,errors=await router.candles(symbol,interval,300)
+        data = _completed_signal_candles(data, interval)
+        if len(data) < 60:
+            raise ValueError(f'Not enough completed {interval} candles yet; received {len(data)}')
         benchmark_context = await _build_market_context(symbol, interval, data)
         result=analyse(data, benchmark_context)
         # Keep pre/post-market quotes separate from completed-candle indicators.
@@ -169,6 +198,7 @@ async def analyse_symbol(symbol:str,interval:str=Query('15min')):
         if confirmation_interval and result['direction'] in ('LONG','SHORT'):
             try:
                 higher_data,higher_provider,higher_errors=await router.candles(symbol,confirmation_interval,200)
+                higher_data = _completed_signal_candles(higher_data, confirmation_interval)
                 higher=analyse(higher_data, benchmark_context)
                 result['base_direction']=result['direction']
                 result['higher_timeframe']=confirmation_interval
