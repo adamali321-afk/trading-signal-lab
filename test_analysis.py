@@ -79,3 +79,33 @@ def test_backtest_can_use_historical_benchmark_context():
     result = run_backtest(candles, max_holding=10, benchmark_candles={"SPY": candles, "QQQ": candles})
     assert result["market_context_included"] is True
     assert "aligned to each signal candle" in result["warning"]
+
+
+def test_intraday_signal_uses_only_completed_candles():
+    from datetime import datetime, timezone
+    from app.main import _completed_signal_candles
+    now = datetime(2026, 12, 22, 15, 42, tzinfo=timezone.utc)
+    rows = [
+        Candle("2026-12-22T15:00:00+00:00", 100, 102, 99, 101, 1000),
+        Candle("2026-12-22T15:15:00+00:00", 101, 103, 100, 102, 1000),
+        Candle("2026-12-22T15:30:00+00:00", 102, 104, 101, 103, 1000),
+        Candle("2026-12-22T15:45:00+00:00", 103, 105, 102, 104, 1000),
+    ]
+    completed = _completed_signal_candles(rows, "15min", now)
+    assert [row.datetime for row in completed] == [
+        "2026-12-22T15:00:00+00:00",
+        "2026-12-22T15:15:00+00:00",
+        "2026-12-22T15:30:00+00:00",
+    ]
+
+
+def test_daily_signal_excludes_current_new_york_session_day():
+    from datetime import datetime, timezone
+    from app.main import _completed_signal_candles
+    now = datetime(2026, 12, 22, 15, 42, tzinfo=timezone.utc)
+    rows = [
+        Candle("2026-12-19T00:00:00+00:00", 100, 102, 99, 101, 1000),
+        Candle("2026-12-22T00:00:00+00:00", 101, 103, 100, 102, 1000),
+    ]
+    completed = _completed_signal_candles(rows, "1day", now)
+    assert [row.datetime for row in completed] == ["2026-12-19T00:00:00+00:00"]
