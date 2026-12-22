@@ -53,6 +53,56 @@ async def usd_eur_rate():
             return {'base':'USD','quote':'EUR','rate':_fx_cache['rate'],'date':_fx_cache['date'],'source':'Frankfurter reference rates','cached':True,'stale':True}
         raise HTTPException(502,f'USD/EUR reference rate unavailable: {str(exc)[:160]}') from exc
 
+
+_yahoo_quote_cache = {}
+
+@app.get('/api/quote/{symbol}')
+async def live_quote(symbol: str):
+    """Yahoo indicative quote including pre/post-market where Yahoo provides it."""
+    symbol = symbol.upper().strip()
+    if not symbol or len(symbol) > 30 or not symbol.replace('-', '').replace('.', '').isalnum():
+        raise HTTPException(400, 'Invalid symbol')
+    now = datetime.now(timezone.utc)
+    cached = _yahoo_quote_cache.get(symbol)
+    if cached and now - cached['fetched_at'] < timedelta(seconds=20):
+        return {**cached['payload'], 'cached': True}
+    url = f'https://query1.finance.yahoo.com/v8/finance/chart/{symbol}'
+    params = {'range': '1d', 'interval': '1m', 'includePrePost': 'true'}
+    headers = {'User-Agent': 'Mozilla/5.0 (compatible; TradingSignalLab/1.0)'}
+    try:
+        async with httpx.AsyncClient(timeout=12, headers=headers) as client:
+            response = await client.get(url, params=params)
+            response.raise_for_status()
+            chart = response.json().get('chart', {})
+        if chart.get('error'):
+            raise RuntimeError(str(chart['error']))
+        result = (chart.get('result') or [None])[0]
+        if not result:
+            raise RuntimeError('Yahoo Finance returned no quote data')
+        meta = result.get('meta', {})
+        state = str(meta.get('marketState') or 'UNKNOWN').upper()
+        regular, pre, post = meta.get('regularMarketPrice'), meta.get('preMarketPrice'), meta.get('postMarketPrice')
+        if state.startswith('PRE') and pre is not None:
+            value, stamp, label = pre, meta.get('preMarketTime'), 'PRE-MARKET'
+        elif state.startswith('POST') and post is not None:
+            value, stamp, label = post, meta.get('postMarketTime'), 'AFTER-HOURS'
+        elif state in ('REGULAR', 'REGULARMARKET') and regular is not None:
+            value, stamp, label = regular, meta.get('regularMarketTime'), 'REGULAR SESSION'
+        else:
+            value, stamp, label = regular, meta.get('regularMarketTime'), 'PREVIOUS CLOSE'
+        if value is None:
+            raise RuntimeError('Yahoo Finance has no usable market price')
+        payload = {'symbol': symbol, 'price': float(value), 'currency': meta.get('currency', 'USD'),
+            'market_state': state, 'session': label, 'timestamp': int(stamp) if stamp else None,
+            'previous_close': float(meta.get('chartPreviousClose') or meta.get('previousClose') or regular or value),
+            'is_live_session_price': label in ('PRE-MARKET', 'REGULAR SESSION', 'AFTER-HOURS'),
+            'source': 'Yahoo Finance chart quote (unofficial)', 'exchange_timezone': meta.get('exchangeTimezoneName'),
+            'cached': False}
+        _yahoo_quote_cache[symbol] = {'payload': payload, 'fetched_at': now}
+        return payload
+    except Exception as exc:
+        raise HTTPException(502, f'Yahoo live quote unavailable: {str(exc)[:180]}') from exc
+
 @app.get('/api/candles/{symbol}')
 async def candles(symbol:str,interval:str=Query('15min'),outputsize:int=Query(300,ge=60,le=5000)):
     if interval not in INTERVALS: raise HTTPException(400,'Unsupported interval')
@@ -96,6 +146,25 @@ async def analyse_symbol(symbol:str,interval:str=Query('15min')):
         data,provider,errors=await router.candles(symbol,interval,300)
         benchmark_context = await _build_market_context(symbol, interval, data)
         result=analyse(data, benchmark_context)
+        # Keep pre/post-market quotes separate from completed-candle indicators.
+        # Intraday directional signals are actionable only during the US regular session.
+        try:
+            quote = await live_quote(symbol)
+            result['live_quote_price'] = quote['price']
+            result['live_quote_session'] = quote['session']
+            result['live_quote_timestamp'] = quote['timestamp']
+            if quote['session'] != 'REGULAR SESSION':
+                result['direction'] = 'WAIT'
+                result['entry_reference'] = None; result['stop_loss'] = None
+                result['take_profit'] = None; result['risk_reward'] = None
+                result['session_gate'] = f"Signal paused: US regular session is not open ({quote['session']}). Indicators use the latest available candle; the Yahoo quote is indicative only."
+            else:
+                result['session_gate'] = 'US regular session confirmed by Yahoo quote.'
+        except Exception as quote_error:
+            result['session_gate'] = f"Session could not be verified ({str(quote_error)[:100]}). No fresh quote is available; intraday signal paused."
+            result['direction'] = 'WAIT'
+            result['entry_reference'] = None; result['stop_loss'] = None
+            result['take_profit'] = None; result['risk_reward'] = None
         confirmation_interval={'5min':'1h','15min':'4h','1h':'4h','4h':'1day'}.get(interval)
         if confirmation_interval and result['direction'] in ('LONG','SHORT'):
             try:
