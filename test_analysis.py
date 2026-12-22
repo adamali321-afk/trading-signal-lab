@@ -65,3 +65,17 @@ def test_market_context_is_included_in_setup_score():
     assert result["score_breakdown"]["LONG"]["Market regime"] == 10
     assert result["score_breakdown"]["LONG"]["Relative strength"] == 5
     assert result["ema200"] is not None
+
+
+def test_backtest_can_use_historical_benchmark_context():
+    from app.backtest import run_backtest
+    candles = []
+    price = 100.0
+    for i in range(260):
+        op = price
+        price *= 1.002
+        cl = price
+        candles.append(Candle(f"2026-04-{(i % 28) + 1:02d}T{i:04d}:00+00:00", op, cl * 1.002, op * .998, cl, 3000))
+    result = run_backtest(candles, max_holding=10, benchmark_candles={"SPY": candles, "QQQ": candles})
+    assert result["market_context_included"] is True
+    assert "aligned to each signal candle" in result["warning"]
