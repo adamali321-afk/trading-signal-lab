@@ -189,6 +189,8 @@ async def analyse_symbol(symbol:str,interval:str=Query('15min')):
         try:
             quote = await live_quote(symbol)
             result['live_quote_price'] = quote['price']
+            result['live_quote_is_live'] = quote['is_live_session_price']
+            result['live_quote_currency'] = quote['currency']
             result['live_quote_session'] = quote['session']
             result['live_quote_timestamp'] = quote['timestamp']
             if quote['session'] != 'REGULAR SESSION':
