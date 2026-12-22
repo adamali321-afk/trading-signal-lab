@@ -61,6 +61,32 @@ async def candles(symbol:str,interval:str=Query('15min'),outputsize:int=Query(30
         return {'symbol':symbol.upper(),'interval':interval,'provider':provider,'provider_fallbacks':errors,'candles':[c.to_dict() for c in data]}
     except Exception as e: raise HTTPException(502,str(e)) from e
 
+
+async def _build_market_context(symbol, interval, candles):
+    """Compare broad-market regime and 20-candle relative strength; fail safely if benchmarks are unavailable."""
+    import asyncio
+    async def fetch_benchmark(ticker):
+        rows, provider, errors = await router.candles(ticker, interval, 220)
+        closes = [row.close for row in rows]
+        ema20 = sum(closes[-20:]) / 20
+        ema50 = sum(closes[-50:]) / 50
+        bias = "BULLISH" if closes[-1] > ema20 > ema50 else "BEARISH" if closes[-1] < ema20 < ema50 else "NEUTRAL"
+        return {"bias": bias, "return20": (closes[-1] / closes[-21] - 1) * 100, "provider": provider}
+    try:
+        spy, qqq = await asyncio.gather(fetch_benchmark("SPY"), fetch_benchmark("QQQ"))
+        if spy["bias"] == qqq["bias"] and spy["bias"] in ("BULLISH", "BEARISH"):
+            regime = spy["bias"].title()
+            bias = spy["bias"]
+        else:
+            regime, bias = "Mixed / sideways", "NEUTRAL"
+        stock_return = (candles[-1].close / candles[-21].close - 1) * 100
+        relative = stock_return - qqq["return20"]
+        return {"market_regime": regime, "market_bias": bias, "relative_strength": relative,
+                "status": f"SPY and QQQ checked ({spy['provider']}; {qqq['provider']})"}
+    except Exception as exc:
+        return {"market_regime": "Unavailable", "market_bias": "NEUTRAL", "relative_strength": None,
+                "status": f"Benchmark context unavailable: {str(exc)[:120]}"}
+
 @app.get('/api/analyse/{symbol}')
 async def analyse_symbol(symbol:str,interval:str=Query('15min')):
     if interval not in INTERVALS: raise HTTPException(400,'Unsupported interval')
@@ -68,12 +94,13 @@ async def analyse_symbol(symbol:str,interval:str=Query('15min')):
     if not symbol or len(symbol)>30: raise HTTPException(400,'Invalid symbol')
     try:
         data,provider,errors=await router.candles(symbol,interval,300)
-        result=analyse(data)
+        benchmark_context = await _build_market_context(symbol, interval, data)
+        result=analyse(data, benchmark_context)
         confirmation_interval={'5min':'1h','15min':'4h','1h':'4h','4h':'1day'}.get(interval)
         if confirmation_interval and result['direction'] in ('LONG','SHORT'):
             try:
                 higher_data,higher_provider,higher_errors=await router.candles(symbol,confirmation_interval,200)
-                higher=analyse(higher_data)
+                higher=analyse(higher_data, benchmark_context)
                 result['base_direction']=result['direction']
                 result['higher_timeframe']=confirmation_interval
                 result['higher_timeframe_direction']=higher['direction']
