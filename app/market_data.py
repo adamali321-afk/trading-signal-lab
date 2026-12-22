@@ -22,7 +22,9 @@ class MarketDataProvider(Protocol):
 class TwelveDataProvider:
     name = "Twelve Data"
     BASE_URL = "https://api.twelvedata.com/time_series"
-    def __init__(self, api_key: str): self.api_key = api_key
+    def __init__(self, api_key: str):
+        self.api_key = api_key
+        self.extended_hours_notice = None
     async def candles(self, symbol: str, interval: str, outputsize: int = 300) -> list[Candle]:
         if not self.api_key: raise RuntimeError("Twelve Data API key is not configured")
         params = {"symbol": symbol, "interval": interval, "outputsize": outputsize, "apikey": self.api_key, "format": "JSON", "order": "ASC", "timezone": "UTC"}
@@ -31,6 +33,11 @@ class TwelveDataProvider:
             params["prepost"] = "true"
         async with httpx.AsyncClient(timeout=25) as client:
             response = await client.get(self.BASE_URL, params=params)
+            if response.status_code == 403 and params.get("prepost") == "true":
+                # Basic subscriptions cannot access extended-hours candles. Retry standard session data.
+                self.extended_hours_notice = "Extended-hours candles are not included in your Twelve Data plan; standard-session candles are being used."
+                params.pop("prepost", None)
+                response = await client.get(self.BASE_URL, params=params)
             if response.status_code >= 400:
                 try:
                     error_payload = response.json()
@@ -39,6 +46,16 @@ class TwelveDataProvider:
                     detail = response.text[:240]
                 raise RuntimeError(f"Twelve Data {response.status_code} for {symbol} ({interval}): {detail}")
             payload = response.json()
+            if payload.get("status") == "error" or "values" not in payload:
+                message = payload.get("message", payload.get("code", "Twelve Data returned no candle values"))
+                if params.get("prepost") == "true" and str(payload.get("code", "")) == "403":
+                    self.extended_hours_notice = "Extended-hours candles are not included in your Twelve Data plan; standard-session candles are being used."
+                    params.pop("prepost", None)
+                    response = await client.get(self.BASE_URL, params=params)
+                    response.raise_for_status()
+                    payload = response.json()
+                else:
+                    raise RuntimeError(message)
         if "values" not in payload:
             raise RuntimeError(payload.get("message", payload.get("code", "Twelve Data returned no candle values")))
         rows=[]
@@ -65,4 +82,4 @@ class MarketDataRouter:
         rows = await provider.candles(symbol, interval, outputsize)
         if len(rows) < 30:
             raise RuntimeError(f"Only {len(rows)} candles returned; at least 30 are required")
-        return rows, provider.name, []
+        return rows, provider.name, ([provider.extended_hours_notice] if provider.extended_hours_notice else [])

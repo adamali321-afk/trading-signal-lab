@@ -97,9 +97,14 @@ async def live_quote(symbol: str):
         return {**cached['payload'], 'cached': True}
     try:
         async with httpx.AsyncClient(timeout=12) as client:
-            response = await client.get('https://api.twelvedata.com/quote', params={
-                'symbol': symbol, 'apikey': TWELVE_DATA_API_KEY, 'prepost': 'true', 'format': 'JSON'
-            })
+            quote_params = {'symbol': symbol, 'apikey': TWELVE_DATA_API_KEY, 'prepost': 'true', 'format': 'JSON'}
+            response = await client.get('https://api.twelvedata.com/quote', params=quote_params)
+            extended_hours_available = True
+            if response.status_code == 403:
+                # Fall back to the standard quote endpoint on subscriptions without extended-hours access.
+                quote_params.pop('prepost', None)
+                response = await client.get('https://api.twelvedata.com/quote', params=quote_params)
+                extended_hours_available = False
             response.raise_for_status()
             payload = response.json()
         if 'status' in payload and payload.get('status') == 'error':
@@ -127,7 +132,7 @@ async def live_quote(symbol: str):
             'previous_close': float(payload.get('previous_close') or value),
             'is_live_session_price': session in ('EXTENDED HOURS', 'REGULAR SESSION'),
             'source': 'Twelve Data quote API', 'exchange': payload.get('exchange'),
-            'is_extended_hours': extended, 'age_seconds': round(age_seconds, 1) if age_seconds is not None else None,
+            'is_extended_hours': extended, 'extended_hours_available': extended_hours_available, 'age_seconds': round(age_seconds, 1) if age_seconds is not None else None,
             'cached': False
         }
         _twelve_quote_cache[symbol] = {'payload': result, 'fetched_at': now}
@@ -193,6 +198,7 @@ async def analyse_symbol(symbol:str,interval:str=Query('15min')):
             result['live_quote_currency'] = quote['currency']
             result['live_quote_session'] = quote['session']
             result['live_quote_timestamp'] = quote['timestamp']
+            result['extended_hours_available'] = quote.get('extended_hours_available', True)
             if quote['session'] != 'REGULAR SESSION':
                 result['direction'] = 'WAIT'
                 result['entry_reference'] = None; result['stop_loss'] = None
