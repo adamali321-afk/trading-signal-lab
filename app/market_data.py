@@ -25,10 +25,20 @@ class TwelveDataProvider:
     def __init__(self, api_key: str): self.api_key = api_key
     async def candles(self, symbol: str, interval: str, outputsize: int = 300) -> list[Candle]:
         if not self.api_key: raise RuntimeError("Twelve Data API key is not configured")
-        params = {"symbol": symbol, "interval": interval, "outputsize": outputsize, "apikey": self.api_key, "format": "JSON", "order": "ASC", "timezone": "UTC", "prepost": "true"}
+        params = {"symbol": symbol, "interval": interval, "outputsize": outputsize, "apikey": self.api_key, "format": "JSON", "order": "ASC", "timezone": "UTC"}
+        # Extended-hours candles are supported only at 1m, 5m, 15m and 30m.
+        if interval in {"1min", "5min", "15min", "30min"}:
+            params["prepost"] = "true"
         async with httpx.AsyncClient(timeout=25) as client:
             response = await client.get(self.BASE_URL, params=params)
-            response.raise_for_status(); payload = response.json()
+            if response.status_code >= 400:
+                try:
+                    error_payload = response.json()
+                    detail = error_payload.get("message", str(error_payload))
+                except Exception:
+                    detail = response.text[:240]
+                raise RuntimeError(f"Twelve Data {response.status_code} for {symbol} ({interval}): {detail}")
+            payload = response.json()
         if "values" not in payload:
             raise RuntimeError(payload.get("message", payload.get("code", "Twelve Data returned no candle values")))
         rows=[]
