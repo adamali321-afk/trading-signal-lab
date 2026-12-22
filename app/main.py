@@ -28,7 +28,7 @@ def home(): return (BASE/'static'/'index.html').read_text(encoding='utf-8')
 
 
 @app.get('/api/health')
-def health(): return {'status':'ok','version':APP_VERSION,'strategy_version':STRATEGY_VERSION,'primary_provider':MARKET_DATA_PROVIDER,'yahoo_fallback_enabled':False,'twelve_data_key_configured':bool(TWELVE_DATA_API_KEY),'alpaca_configured':bool(ALPACA_API_KEY and ALPACA_SECRET_KEY),'alpaca_feed':'IEX' if ALPACA_API_KEY and ALPACA_SECRET_KEY else None,'live_trading_enabled':False}
+def health(): return {'status':'ok','version':APP_VERSION,'strategy_version':STRATEGY_VERSION,'primary_provider':MARKET_DATA_PROVIDER,'yahoo_fallback_enabled':False,'twelve_data_key_configured':bool(TWELVE_DATA_API_KEY),'alpaca_configured':bool(ALPACA_API_KEY and ALPACA_SECRET_KEY),'alpaca_feed':'IEX' if ALPACA_API_KEY and ALPACA_SECRET_KEY else None,'alpaca_extended_hours_enabled':bool(ALPACA_API_KEY and ALPACA_SECRET_KEY),'live_trading_enabled':False}
 
 @app.get('/api/watchlist')
 def watchlist(): return WATCHLIST
@@ -100,6 +100,7 @@ async def live_quote(symbol: str):
             raise RuntimeError("Alpaca API credentials are not configured; add ALPACA_API_KEY and ALPACA_SECRET_KEY.")
         if not result.get('price') or result['price'] <= 0:
             raise RuntimeError("Alpaca did not return a valid latest trade or previous close.")
+        result['session_state'] = result.get('session')
         result['cached'] = False
         _twelve_quote_cache[symbol] = {'payload': result, 'fetched_at': now}
         return result
